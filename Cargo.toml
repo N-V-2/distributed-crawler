@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+url = "2" 
+governor = "0.6"
+dashmap = "6"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+async-channel = "2"
+anyhow = "1"
 clap = "4.6.7"
 redis = "1.2.2"
 reqwest = "0.13.5"
