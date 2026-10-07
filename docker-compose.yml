@@ -1,0 +1,8 @@
+services:
+  redis:
+    image: redis:7
+    container_name: crawl-redis
+    # protected-mode off so nodes on other machines can reach it by IP (lab use only)
+    command: ["redis-server", "--protected-mode", "no"]
+    ports:
+      - "6379:6379"

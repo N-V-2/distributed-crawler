@@ -1,1 +1,5 @@
 /target
+bigsite/
+zipsite/
+node*.log
+server.log

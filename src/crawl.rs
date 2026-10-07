@@ -1,98 +1,70 @@
-use async_channel::Sender;
-use anyhow::Result;
-use scraper::{Html, Selector};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use url::Url;
 use crate::crawler_state::CrawlerState;
+use crate::parse::parse_html;
+use crate::store::{self, Con};
+use crate::url_rules::{canon, ext_of};
+use anyhow::Result;
+use reqwest::{Client, Response, header::CONTENT_TYPE};
+use std::time::Duration;
 
-pub fn ext_of(u: &Url) -> String {
-    let last = u.path().rsplit('/').next().unwrap_or("");
-    match last.rsplit_once('.'){
-       Some((_,e)) if !e.is_empty() => e.to_lowercase(),
-       _ => "html".to_string(),
-    }
-}
-pub fn normalize(page: &Url, href: &str, base: &str) -> Option<Url> { 
-    let mut u = page.join(href).ok()?;
-    if u.scheme() != "http" && u.scheme() != "https" {
-        return None; // when it is not http or https
-    }
-    u.set_fragment(None); // drop the pragment
-    if !(u.as_str().starts_with(base)){
-        return None;
-    }
-    return Some(u)
-}
-
-pub async fn crawl_page(
-    state: Arc<CrawlerState>,
-    url: Url,
-    link_tx: Sender<Url>,
-    in_flight: Arc<AtomicUsize>,
-) -> Result<()> {
-    let response = state.client.get(url.clone()).send().await?;
-    // Only 
+pub async fn crawl_page(state: &CrawlerState, job: &str, url: &str) -> Result<()> {
+    let mut con = state.redis.clone();
+    let base = store::base(&mut con, job).await?;
+    let Some(response) = get_with_retry(&state.client, url).await else {
+        tracing::warn!(%url, " request failed");
+        return mark_broken(&mut con, job).await;
+    };
     if !response.status().is_success() {
         tracing::warn!(url = %url, status = %response.status(), "non- success status");
-        return Ok(());
+        return mark_broken(&mut con, job).await;
     }
-    state.num_files.fetch_add(1, Ordering::SeqCst); //add 1 to aotmic counter
-    *state.ext_counts.entry(ext_of(&url)).or_insert(0)+=1; //update extension in Dashmap
+    let Some(final_url) = canon(response.url().clone()) else {
+        return mark_broken(&mut con, job).await;
+    };
+    if !final_url.as_str().starts_with(&base) {
+        return mark_broken(&mut con, job).await;
+    }
+    let ext = ext_of(&final_url);
     let content_type = response
         .headers()
-        .get("content-type")
+        .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    
-    if !content_type.contains("text/html") {
-        return Ok(());
-    }
-
-    let body = response.text().await?;
-    let links = {
-        let document = Html::parse_document(&body);
-        let selector = Selector::parse("a[href]").unwrap();
-        let mut links = Vec::new();
-
-        for element in document.select(&selector) {
-            if let Some(href) = element.value().attr("href") {
-                if let Some(absolute) = normalize(&url, href, &state.base) {
-                    //Skip if already visited
-                    if state.visited.insert(absolute.to_string()){
-                        links.push(absolute);
-                    }
-                }
-            }
-        }
-        
-        links
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml");
+    let (words, links) = if is_html {
+        let Ok(body) = response.text().await else {
+            return mark_broken(&mut con, job).await;
+        };
+        parse_html(&body, &final_url, &base)
+    } else {
+        drop(response);
+        (0, Vec::new())
     };
 
-    for link in links{
-        in_flight.fetch_add(1, Ordering::SeqCst);
-        if link_tx.send(link).await.is_err() {
-            in_flight.fetch_sub(1, Ordering::SeqCst);
-        }
+    let final_str = final_url.to_string();
+    if final_str != url && !store::claim(&mut con, job, &final_str).await? {
+        store::finish(&mut con, job, "alias", "", 0, &[]).await?;
+    } else {
+        store::finish(&mut con, job, "file", &ext, words, &links).await?;
     }
-    tracing::info!(url = %url, "crawled successfully");
+    tracing::info!(%url, words, new_links = links.len(),  "crawled successfully");
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+async fn mark_broken(con: &mut Con, job: &str) -> Result<()> {
+    store::finish(con, job, "broken", "", 0, &[]).await?;
+    Ok(())
+}
 
-    fn e(s: &str) -> String {
-        ext_of(&Url::parse(s).unwrap())
+async fn get_with_retry(client: &Client, url: &str) -> Option<Response> {
+    for attempt in 0..2 {
+        match client.get(url).send().await {
+            Ok(r) if r.status().is_server_error() && attempt == 0 => {}
+            Ok(r) => return Some(r),
+            Err(_) if attempt == 0 => {}
+            Err(_) => return None,
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-
-    #[test]
-    fn extensions() {
-        assert_eq!(e("http://h/a/b.JPEG"), "jpeg");
-        assert_eq!(e("http://h/api/"), "html");
-        assert_eq!(e("http://h/docs/intro"), "html");
-        assert_eq!(e("http://h/v1.2/readme"), "html");
-        assert_eq!(e("http://h/"), "html");
-    }
+    None
 }
